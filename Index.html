@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#1565c0" />
+  <title>Skener obalů a gramáže</title>
+  <script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
+  <style>
+    :root {
+      --bg: #f4f6f9;
+      --card: #ffffff;
+      --primary: #1565c0;
+      --primary-dark: #0d47a1;
+      --text: #1c2430;
+      --muted: #5c6b7f;
+      --border: #dce3ec;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 14px; }
+    .app { max-width: 640px; margin: 0 auto; }
+    h1 { font-size: 1.35rem; margin: 0 0 10px; }
+    button {
+      border: 0; border-radius: 10px; padding: 11px 14px; font-size: 0.95rem;
+      font-weight: 600; cursor: pointer; background: var(--primary); color: #fff;
+    }
+    button:active { background: var(--primary-dark); }
+    button.secondary { background: #e3ebf5; color: var(--text); }
+    button.danger { background: #c62828; color: #fff; }
+    .full { width: 100%; }
+    .status { margin: 10px 0; font-size: 0.9rem; color: var(--muted); min-height: 1.2em; }
+    #scanner-box {
+      display: none; background: #000; border-radius: 12px; overflow: hidden;
+      margin-bottom: 14px; position: relative;
+    }
+    video { width: 100%; max-height: 260px; object-fit: cover; display: block; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; margin-bottom: 10px; display: flex; gap: 12px; align-items: center;
+    }
+    .thumb {
+      width: 68px; height: 68px; border-radius: 8px; object-fit: cover;
+      background: #eef2f7; flex-shrink: 0;
+    }
+    .meta { flex: 1; min-width: 0; }
+    .title { font-weight: 700; font-size: 1rem; word-break: break-word; }
+    .sub { font-size: 0.88rem; color: var(--muted); margin-top: 2px; }
+    .actions { display: flex; flex-direction: column; gap: 6px; }
+    .actions button { padding: 7px 10px; font-size: 0.82rem; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.55);
+      display: none; align-items: center; justify-content: center; padding: 14px; z-index: 20;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--card); border-radius: 14px; padding: 16px;
+      width: 100%; max-width: 460px; max-height: 90vh; overflow-y: auto;
+    }
+    label { display: block; font-size: 0.85rem; font-weight: 600; margin-top: 10px; margin-bottom: 4px; }
+    input[type="text"] {
+      width: 100%; padding: 10px; border: 1px solid var(--border);
+      border-radius: 8px; font-size: 0.95rem;
+    }
+    .photo-row { display: flex; gap: 12px; align-items: center; margin-top: 8px; }
+    .modal-footer { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <h1>Skener obalů a gramáže</h1>
+    <button id="toggleScanBtn" class="full">Naskenovat čárový kód</button>
+    <div id="status" class="status">Připraveno ke skenování</div>
+
+    <div id="scanner-box">
+      <video id="video" playsinline muted></video>
+    </div>
+
+    <h2 style="font-size: 1.05rem; margin: 14px 0 8px;">Uložené položky (<span id="count">0</span>)</h2>
+    <div id="list"></div>
+  </div>
+
+  <!-- Dialog pro kontrolu / ruční úpravu a focení obalu -->
+  <div id="editModal" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="modalTitle" style="margin: 0 0 6px;">Produkt</h3>
+      <div id="modalBarcode" class="sub"></div>
+
+      <div class="photo-row">
+        <img id="previewImg" class="thumb" alt="Náhled obalu" />
+        <div>
+          <button type="button" id="takePhotoBtn" class="secondary">Vyfotit obal</button>
+          <input type="file" id="cameraInput" accept="image/*" capture="environment" style="display:none" />
+        </div>
+      </div>
+
+      <label for="nameInput">Název produktu</label>
+      <input id="nameInput" type="text" placeholder="Např. Máslo trutnovské" />
+
+      <label for="weightInput">Gramáž / objem</label>
+      <input id="weightInput" type="text" placeholder="Např. 250 g, 500 ml" />
+
+      <div class="modal-footer">
+        <button type="button" id="cancelBtn" class="secondary">Zrušit</button>
+        <button type="button" id="saveBtn">Uložit</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DB_NAME = "BarcodeWeightPWA";
+    const STORE_NAME = "products";
+
+    let db;
+    let codeReader = null;
+    let scanning = false;
+    let currentDraft = null;
+    let currentPhotoDataUrl = null;
+
+    const statusEl = document.getElementById("status");
+    const listEl = document.getElementById("list");
+    const countEl = document.getElementById("count");
+    const scannerBox = document.getElementById("scanner-box");
+    const toggleScanBtn = document.getElementById("toggleScanBtn");
+    const editModal = document.getElementById("editModal");
+    const previewImg = document.getElementById("previewImg");
+    const cameraInput = document.getElementById("cameraInput");
+    const nameInput = document.getElementById("nameInput");
+    const weightInput = document.getElementById("weightInput");
+
+    function setStatus(msg) {
+      statusEl.textContent = msg;
+    }
+
+    function openDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const database = req.result;
+          if (!database.objectStoreNames.contains(STORE_NAME)) {
+            database.createObjectStore(STORE_NAME, { keyPath: "barcode" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function getAllProducts() {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const req = tx.objectStore(STORE_NAME).getAll();
+        req.onsuccess = () => {
+          const items = req.result || [];
+          items.sort((a, b) => (b.scannedAt || 0) - (a.scannedAt || 0));
+          resolve(items);
+        };
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function saveProductToDb(item) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const req = tx.objectStore(STORE_NAME).put(item);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function deleteProductFromDb(barcode) {
+      return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        const req = tx.objectStore(STORE_NAME).delete(barcode);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    async function renderList() {
+      const items = await getAllProducts();
+      countEl.textContent = items.length;
+      listEl.innerHTML = "";
+
+      if (items.length === 0) {
+        listEl.innerHTML = '<div class="sub">Zatím žádné uložené položky.</div>';
+        return;
+      }
+
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "card";
+
+        const img = document.createElement("img");
+        img.className = "thumb";
+        img.src = item.photoDataUrl || item.imageUrl || "";
+        img.alt = item.name || item.barcode;
+
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.innerHTML = `
+          <div class="title">${escapeHtml(item.name || "Bez názvu")}</div>
+          <div class="sub">Gramáž: ${escapeHtml(item.weight || "Neuvedeno")}</div>
+          <div class="sub">Kód: ${escapeHtml(item.barcode)}</div>
+        `;
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+
+        const editBtn = document.createElement("button");
+        editBtn.className = "secondary";
+        editBtn.textContent = "Upravit";
+        editBtn.onclick = () => openEditor(item);
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "danger";
+        delBtn.textContent = "Smazat";
+        delBtn.onclick = async () => {
+          await deleteProductFromDb(item.barcode);
+          setStatus(`Smazáno: ${item.name || item.barcode}`);
+          renderList();
+        };
+
+        actions.append(editBtn, delBtn);
+        card.append(img, meta, actions);
+        listEl.appendChild(card);
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, (m) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[m]));
+    }
+
+    function openEditor(product) {
+      currentDraft = { ...product };
+      currentPhotoDataUrl = product.photoDataUrl || null;
+      document.getElementById("modalTitle").textContent = "Úprava položky";
+      document.getElementById("modalBarcode").textContent = `Čárový kód: ${product.barcode}`;
+      nameInput.value = product.name || "";
+      weightInput.value = product.weight || "";
+      previewImg.src = currentPhotoDataUrl || product.imageUrl || "";
+      editModal.classList.add("open");
+    }
+
+    function closeEditor() {
+      editModal.classList.remove("open");
+      currentDraft = null;
+      currentPhotoDataUrl = null;
+    }
+
+    document.getElementById("cancelBtn").onclick = closeEditor;
+
+    document.getElementById("takePhotoBtn").onclick = () => {
+      cameraInput.value = "";
+      cameraInput.click();
+    };
+
+    cameraInput.onchange = (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const maxSide = 600;
+          let { width, height } = img;
+          if (width > height && width > maxSide) {
+            height = Math.round((height * maxSide) / width);
+            width = maxSide;
+          } else if (height > maxSide) {
+            width = Math.round((width * maxSide) / height);
+            height = maxSide;
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+          currentPhotoDataUrl = canvas.toDataURL("image/jpeg", 0.82);
+          previewImg.src = currentPhotoDataUrl;
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    };
+
+    document.getElementById("saveBtn").onclick = async () => {
+      if (!currentDraft) return;
+      const finalItem = {
+        ...currentDraft,
+        name: nameInput.value.trim() || `Produkt ${currentDraft.barcode}`,
+        weight: weightInput.value.trim() || "Neuvedeno",
+        photoDataUrl: currentPhotoDataUrl,
+        scannedAt: Date.now()
+      };
+      await saveProductToDb(finalItem);
+      setStatus(`Uloženo: ${finalItem.name} (${finalItem.weight})`);
+      closeEditor();
+      renderList();
+    };
+
+    async function lookupBarcode(barcode) {
+      setStatus(`Hledám kód ${barcode}...`);
+      const existingList = await getAllProducts();
+      const existing = existingList.find((x) => x.barcode === barcode);
+
+      try {
+        const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(barcode)}.json`);
+        const data = await res.json();
+        const p = data?.product;
+
+        openEditor({
+          barcode,
+          name: p?.product_name || existing?.name || "",
+          weight: p?.quantity || existing?.weight || "",
+          imageUrl: p?.image_front_url || p?.image_url || existing?.imageUrl || null,
+          photoDataUrl: existing?.photoDataUrl || null
+        });
+
+        setStatus(
+          p && (p.product_name || p.quantity)
+            ? "Nalezeno online – zkontroluj nebo uprav údaje"
+            : "Online nenalezeno – doplň údaje a případně vyfoť obal"
+        );
+      } catch (err) {
+        openEditor(existing || {
+          barcode,
+          name: "",
+          weight: "",
+          imageUrl: null,
+          photoDataUrl: null
+        });
+        setStatus("Chyba při dotazu na web – můžeš doplnit ručně");
+      }
+    }
+
+    async function startScanner() {
+      if (!window.ZXing) {
+        setStatus("Nepodařilo se načíst knihovnu skeneru (zkontroluj internet).");
+        return;
+      }
+      scannerBox.style.display = "block";
+      toggleScanBtn.textContent = "Zavřít kameru";
+      scanning = true;
+      setStatus("Namiř kameru na čárový kód...");
+
+      codeReader = new ZXing.BrowserMultiFormatReader();
+      try {
+        await codeReader.decodeFromConstraints(
+          { video: { facingMode: { ideal: "environment" } } },
+          "video",
+          (result, err) => {
+            if (!scanning) return;
+            if (result) {
+              const code = result.getText();
+              stopScanner();
+              lookupBarcode(code);
+            }
+          }
+        );
+      } catch (e) {
+        stopScanner();
+        setStatus(`Kamera se nespustila: ${e.message || e}`);
+      }
+    }
+
+    function stopScanner() {
+      scanning = false;
+      if (codeReader) {
+        codeReader.reset();
+        codeReader = null;
+      }
+      scannerBox.style.display = "none";
+      toggleScanBtn.textContent = "Naskenovat čárový kód";
+    }
+
+    toggleScanBtn.onclick = () => {
+      if (scanning) {
+        stopScanner();
+        setStatus("Kamera zavřena");
+      } else {
+        startScanner();
+      }
+    };
+
+    (async () => {
+      db = await openDb();
+      await renderList();
+    })();
+  </script>
+</body>
+</html>
